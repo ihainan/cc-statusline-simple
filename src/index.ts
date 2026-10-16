@@ -377,12 +377,19 @@ function persistUsage(state: UsageState, nowSec: number, sessionId: string | und
     const prevKey = prev
       ? JSON.stringify([prev?.five_hour?.used_percentage ?? null, prev?.five_hour?.resets_at_epoch ?? null, prev?.weekly?.used_percentage ?? null, prev?.weekly?.resets_at_epoch ?? null])
       : null;
-    // Numbers differ from this session's last record => a new API response landed
-    // this render (as opposed to an idle re-render replaying an old payload).
-    const hasNewReading = changeKey !== prevKey;
-    if (hasNewReading) {
+    if (changeKey !== prevKey) {
       appendFileSync(historyPath, JSON.stringify(record) + "\n");
     }
+    // Did a new API response land this render (vs. an idle re-render replaying an
+    // old payload)? Only a window that is present now and differs from this
+    // session's own last record of it counts. A window merely dropping out because
+    // its reset passed (5h expiry while idle) changes changeKey above but is NOT a
+    // new reading — treating it as one let idle sessions push stale numbers.
+    const winKey = (w: any): string | null =>
+      w ? JSON.stringify([w.used_percentage ?? null, w.resets_at_epoch ?? null]) : null;
+    const hasNewReading =
+      (fiveRec != null && winKey(fiveRec) !== winKey(prev?.five_hour)) ||
+      (weekRec != null && winKey(weekRec) !== winKey(prev?.weekly));
 
     // 2) Global current snapshot. rate_limits is account-global and, within a
     // single window, used_percentage only ever grows (usage accumulates until the
@@ -390,10 +397,13 @@ function persistUsage(state: UsageState, nowSec: number, sessionId: string | und
     // response, so an idle session re-rendering its status line would otherwise
     // clobber an active session's higher (truer) value with a stale-but-not-yet-
     // expired low one — making the snapshot flap between sessions.
-    // Rule: per window keep the MAXIMUM used_percentage; advance (reset to a lower
-    // value) only when a genuinely newer window starts, detected by a later reset
-    // epoch. Reset epochs are compared solely to spot that boundary — never to pick
-    // a "winner" by reset time, which previously let an outlier reset stick.
+    // Rule: within a window only a NEW reading (see hasNewReading) may move the
+    // value; idle replays never do — neither down (old low number over a newer
+    // high one) nor up (pre-reset high number over a mid-window reset). Among new
+    // readings, small dips are concurrency skew (keep max); a large drop is a
+    // reset. A genuinely newer window (later reset epoch) is always taken. Reset
+    // epochs are compared solely to spot that boundary — never to pick a "winner"
+    // by reset time, which previously let an outlier reset stick.
     const snapshotPath = join(dir, "usage.json");
     let stored: any = null;
     if (existsSync(snapshotPath)) {
@@ -403,14 +413,7 @@ function persistUsage(state: UsageState, nowSec: number, sessionId: string | und
         stored = null;
       }
     }
-    // prevOwnWin: what THIS session recorded for this window last time (null when
-    // it has never reported one). Used to tell a genuine mid-window reset from an
-    // idle session replaying an old payload — see the RESET_DROP notes below.
-    const mergeWindow = (
-      incoming: WindowRecord,
-      storedWin: any,
-      prevOwnWin: any,
-    ): WindowRecord => {
+    const mergeWindow = (incoming: WindowRecord, storedWin: any): WindowRecord => {
       const storedEpoch: number | null = storedWin?.resets_at_epoch ?? null;
       const storedFresh = storedWin != null && (storedEpoch == null || storedEpoch > nowSec);
       const storedRec: WindowRecord = storedFresh ? (storedWin as WindowRecord) : null;
@@ -422,55 +425,39 @@ function persistUsage(state: UsageState, nowSec: number, sessionId: string | und
         if (incEpoch > stEpoch) return incoming; // new window started — reset to incoming
         if (incEpoch < stEpoch) return storedRec; // incoming is from an older window
       }
-      // Same window (or epoch unknown): keep the higher used_percentage, but take
-      // the incoming reset countdown so resets_in_seconds stays fresh.
+      // Same window (or epoch unknown). Keeping the stored number still takes the
+      // incoming reset countdown so resets_in_seconds stays fresh.
+      const keepStored = (): WindowRecord => ({
+        ...incoming,
+        used_percentage: storedRec.used_percentage,
+        remaining_percentage: storedRec.remaining_percentage,
+      });
+      // Idle sessions re-render (terminal focus, resize, resume, refreshInterval)
+      // and hand back the rate_limits of their last API response, which can be
+      // days old. Everything they report was already merged when it was new, so a
+      // replay can only be stale: it must neither drag the value down (real bug:
+      // true 86% overwritten by a two-day-old 55%) nor push it back up after a
+      // mid-window reset (real bug: plan upgrade reset weekly 98% -> 0%, then idle
+      // pre-upgrade sessions kept restoring 93-98% via keep-max for hours).
+      if (!hasNewReading) return keepStored();
       const incUsed = incoming.used_percentage ?? -1;
       const stUsed = storedRec.used_percentage ?? -1;
-      // Within a window usage only ever grows, so a *large* drop at the same epoch
-      // means Anthropic reset the quota mid-window (e.g. an official goodwill
-      // reset); accept it, or the stale pre-reset max would mask the new low value.
-      // But a drop is only believable when THIS render carries a new reading that
-      // is itself lower than what this same session last saw:
-      //   - hasNewReading: the session's numbers changed since its last record,
-      //     i.e. a new API response landed. Idle sessions re-render (terminal
-      //     focus, resize, resume) and hand back a payload from their last API
-      //     response, which can be days old — those must never drag the global
-      //     value down.
-      //   - ownDrop: the fresh reading is below this session's own previous one.
-      //     A real reset is observed as a drop by whoever is actually running.
-      //     With no comparable prior reading — never reported one, or last
-      //     reported a different window — the reading is simply taken as current
-      //     (a first API response is current by definition), or a reset would
-      //     never be picked up by a freshly started or week-old session. That
-      //     does not reopen the idle-clobber path: an idle replay carries the
-      //     same window as both the stored value and its own last record (an
-      //     older window is already rejected by the epoch comparison above).
-      // Concurrent active sessions can still be a few points apart because each
-      // reports as of its own last response; keep-max absorbs that skew.
+      // A new reading is the account-global value as of a just-landed response.
+      // Concurrent active sessions can still be a point or two apart (each reports
+      // as of its own last response) — keep-max absorbs that skew. Within a window
+      // usage only grows, so a *large* drop means Anthropic reset the quota
+      // mid-window (plan upgrade, goodwill reset): take the fresh low value.
       const RESET_DROP = 5;
-      const comparableOwn =
-        prevOwnWin != null && (prevOwnWin.resets_at_epoch ?? null) === incEpoch
-          ? prevOwnWin.used_percentage ?? null
-          : null;
-      const ownDrop = comparableOwn == null || comparableOwn - incUsed >= RESET_DROP;
-      if (incUsed >= 0 && stUsed - incUsed >= RESET_DROP && hasNewReading && ownDrop) {
-        return incoming; // mid-window reset detected — take the fresh low value
-      }
-      if (stUsed > incUsed) {
-        return {
-          ...incoming,
-          used_percentage: storedRec.used_percentage,
-          remaining_percentage: storedRec.remaining_percentage,
-        };
-      }
+      if (incUsed >= 0 && stUsed - incUsed >= RESET_DROP) return incoming;
+      if (stUsed > incUsed) return keepStored();
       return incoming;
     };
 
     const snapshot = {
       updated_at: nowSec,
       session_id: sessionId ?? null,
-      five_hour: mergeWindow(fiveRec, stored?.five_hour, prev?.five_hour),
-      weekly: mergeWindow(weekRec, stored?.weekly, prev?.weekly),
+      five_hour: mergeWindow(fiveRec, stored?.five_hour),
+      weekly: mergeWindow(weekRec, stored?.weekly),
     };
     const tmp = `${snapshotPath}.tmp`;
     writeFileSync(tmp, JSON.stringify(snapshot));

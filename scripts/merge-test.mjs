@@ -14,10 +14,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+// CSL_CLI 可指向临时构建产物,先测再覆盖正在使用的 dist/cli.js。
+const CLI = process.env.CSL_CLI || fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const now = Math.floor(Date.now() / 1000);
 const WEEK = now + 3 * 86400;   // 本周窗口,尚未重置
 const PAST = now - 3600;        // 已过期的 5h 窗口
+const FIVE = now + 3600;        // 仍有效的 5h 窗口
 
 function setup({ stored, history }) {
   const home = mkdtempSync(join(tmpdir(), "csl-home-"));
@@ -87,14 +89,14 @@ const cases = [];
   cases.push(["正常增长照常更新", weeklyOf(dir), 87]);
 }
 
-// 5) 并发会话读数落后(60->61,但全局已 86):保持最大值
+// 5) 并发活跃会话差一两个点(各自按自己上一次响应报数):保持最大值
 {
   const { home, dir } = setup({
     stored: { updated_at: now, session_id: "A", five_hour: null, weekly: win(86) },
-    history: { B: [{ updated_at: now - 60, session_id: "B", five_hour: null, weekly: win(60) }] },
+    history: { B: [{ updated_at: now - 60, session_id: "B", five_hour: null, weekly: win(84) }] },
   });
-  render({ home, sessionId: "B", weeklyUsed: 61 });
-  cases.push(["并发落后读数保持最大值", weeklyOf(dir), 86]);
+  render({ home, sessionId: "B", weeklyUsed: 85 });
+  cases.push(["并发小幅落后读数保持最大值", weeklyOf(dir), 86]);
 }
 
 // 6) 每周正常到点重置:新窗口(更晚的 epoch)+ 低用量,立即采纳
@@ -131,6 +133,48 @@ const cases = [];
   });
   render({ home, sessionId: "B", weeklyUsed: 20 });
   cases.push(["闲置覆盖(大差值)仍被挡住", weeklyOf(dir), 86]);
+}
+
+// 9) 真实 bug(升级套餐中途重置):重置已被采纳(全局 0),升级前闲置的会话重绘
+//    交回旧的 98——其 5h 窗口恰好过期掉出,不能因此被当成新读数把全局抬回去
+{
+  const { home, dir } = setup({
+    stored: { updated_at: now, session_id: "A", five_hour: win(1, FIVE), weekly: win(0) },
+    history: { B: [{ updated_at: now - 7200, session_id: "B", five_hour: win(38, PAST), weekly: win(98) }] },
+  });
+  render({ home, sessionId: "B", weeklyUsed: 98, fiveUsed: 38, fiveEpoch: PAST });
+  cases.push(["重置后闲置会话重放旧高值不回抬", weeklyOf(dir), 0]);
+}
+
+// 10) 同上,闲置会话 5h 仍有效、数字没变:同样不回抬
+{
+  const { home, dir } = setup({
+    stored: { updated_at: now, session_id: "A", five_hour: win(1, FIVE), weekly: win(0) },
+    history: { B: [{ updated_at: now - 600, session_id: "B", five_hour: win(30, FIVE), weekly: win(93) }] },
+  });
+  render({ home, sessionId: "B", weeklyUsed: 93, fiveUsed: 30, fiveEpoch: FIVE });
+  cases.push(["重置后闲置会话(5h 未过期)不回抬", weeklyOf(dir), 0]);
+}
+
+// 11) 卡死自愈:全局已被旧高值污染(93),活跃会话自己一直是低值(4),
+//     拿到新响应(5h 16->17)时应把全局拉回 5
+{
+  const { home, dir } = setup({
+    stored: { updated_at: now, session_id: "X", five_hour: win(16, FIVE), weekly: win(93) },
+    history: { A: [{ updated_at: now - 60, session_id: "A", five_hour: win(16, FIVE), weekly: win(4) }] },
+  });
+  render({ home, sessionId: "A", weeklyUsed: 5, fiveUsed: 17, fiveEpoch: FIVE });
+  cases.push(["被污染的全局值由活跃会话新读数纠正", weeklyOf(dir), 5]);
+}
+
+// 12) 闲置会话 5h 过期掉出(changeKey 变了)且周读数偏低:不得拉低(旧 ownDrop 防的场景)
+{
+  const { home, dir } = setup({
+    stored: { updated_at: now, session_id: "A", five_hour: null, weekly: win(86) },
+    history: { B: [{ updated_at: now - 172800, session_id: "B", five_hour: win(10, PAST), weekly: win(56) }] },
+  });
+  render({ home, sessionId: "B", weeklyUsed: 56, fiveUsed: 10, fiveEpoch: PAST });
+  cases.push(["闲置会话 5h 过期不算新读数", weeklyOf(dir), 86]);
 }
 
 let bad = 0;
